@@ -1,14 +1,20 @@
 from io import BytesIO
 from typing import Optional
-from aiohttp import ClientResponseError
 
 import discord
+from discord import Forbidden
+from redbot.core import commands
 from redbot.core.utils.chat_formatting import inline
 
 from nextcloud.nextcloud_api import NextCloudAPI
+from nextcloud.provisioner import (
+    InvalidUsernameError,
+    UserAlreadyExistsError,
+    ProvisioningError,
+    normalize_username,
+    provision_account,
+)
 from tsutils.cogs.apicog import CogWithEndpoints, endpoint
-
-from redbot.core import commands
 
 
 class NextCloud(CogWithEndpoints):
@@ -19,8 +25,7 @@ class NextCloud(CogWithEndpoints):
     def __init__(self, bot, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.bot = bot
-
-        self.api = None
+        self.api: NextCloudAPI | None = None
 
     async def cog_load(self):
         await super().cog_load()
@@ -28,13 +33,12 @@ class NextCloud(CogWithEndpoints):
         keys = await self.bot.get_shared_api_tokens("nextcloud")
         if "nextcloud_secret" not in keys:
             raise ValueError(
-                "NextCloud cog requires 'nextcloud_secret' shared_api_token. Set this via [p]set api"
+                "NextCloud cog requires 'nextcloud_secret' shared_api_token. "
+                "Set this via [p]set api nextcloud nextcloud_secret <token>"
             )
-        if "windmill_secret" not in keys:
-            raise ValueError(
-                "NextCloud cog requires 'windmill_secret' shared_api_token. Set this via [p]set api"
-            )
-        self.api = NextCloudAPI(keys["nextcloud_secret"], keys["windmill_secret"])
+
+        base_url = keys.get("nextcloud_base_url", "https://admin.gsus.work")
+        self.api = NextCloudAPI(keys["nextcloud_secret"], base_url=base_url)
 
     async def red_get_data_for_user(self, *, user_id):
         """Get a user's personal data."""
@@ -48,13 +52,27 @@ class NextCloud(CogWithEndpoints):
         """
         return
 
+    # ------------------------------------------------------------------
+    # API endpoint - Get user info
+    # ------------------------------------------------------------------
+
     @endpoint("user_info")
     async def user_info(self, user_id: int):
-        """Get info about a user."""
+        """Get info about a Discord user for use by Nextcloud."""
+        guild = self.bot.get_guild(self.GSUS_SERVER_ID)
+        if guild is None:
+            return {
+                "response": {"error": "GSUS server is unavailable."},
+                "status": 503,
+            }
+
         try:
-            member = await self.bot.get_guild(self.GSUS_SERVER_ID).fetch_member(user_id)
+            member = await guild.fetch_member(user_id)
         except discord.NotFound:
-            return {"response": {"error": "Member not in GSUS server."}, "status": 404}
+            return {
+                "response": {"error": "Member not in GSUS server."},
+                "status": 404,
+            }
 
         return {
             "response": {
@@ -65,6 +83,10 @@ class NextCloud(CogWithEndpoints):
             },
             "status": 200,
         }
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
 
     @commands.group()
     async def nextcloud(self, ctx):
@@ -77,32 +99,107 @@ class NextCloud(CogWithEndpoints):
         ...
 
     @account.command()
-    async def new(self, ctx, user: Optional[discord.User]):
-        """Create a new account."""
-        user = user or ctx.author
+    async def new(self, ctx, user: Optional[discord.Member]):
+        """Create a new NextCloud account.
 
-        try:
-            resp = await self.api.create_new_account(user.id)
-        except ClientResponseError as e:
-            if e.status == 409:
-                await ctx.send("You already have an account.")
-                return
-            if e.status == 500:
-                await ctx.send(
-                    "Internal server error, please contact a member of the Tech Team."
-                )
-                return
-        except Exception:
-            await ctx.send(
-                "The bot has died :( Please contact a member of the Tech Team"
-            )
+        Optionally pass a server member to create an account on their behalf
+        (admin use). Defaults to the command invoker.
+        """
+        member = await self._resolve_member(ctx, user)
+        if member is None:
             return
 
-        print(resp)
-        username = resp["username"]
-        password = resp["password"]
+        role_ids = self._member_role_ids(member)
+        try:
+            username = normalize_username(member.name)
+            result = await self._provision_account(username, role_ids)
+        except InvalidUsernameError:
+            await ctx.send(
+                "Unable to convert the Discord username into a valid Nextcloud username. "
+                "Please contact a member of the Tech Team."
+            )
+            return
+        except UserAlreadyExistsError:
+            await ctx.send("You already have an account.")
+            return
+        except ProvisioningError:
+            await ctx.send(
+                "The account could not be created. Please contact a member of the Tech Team."
+            )
+            raise
+        except Exception:
+            await ctx.send(
+                "The bot has died :( Please contact a member of the Tech Team."
+            )
+            raise
+
         await ctx.tick()
-        await user.send(
-            f"Your account has been created.\n\n"
-            f"Your username is {inline(username)} and your password is {inline(password)}."
+        await self._send_credentials(ctx, member, result)
+
+    async def _resolve_member(
+        self, ctx, user: Optional[discord.Member]
+    ) -> Optional[discord.Member]:
+        """Resolve the target Discord member for account creation."""
+        if user is not None:
+            return user
+
+        if isinstance(ctx.author, discord.Member):
+            return ctx.author
+
+        guild = self.bot.get_guild(self.GSUS_SERVER_ID)
+        if guild is None:
+            await ctx.send("GSUS server is unavailable. Please try again later.")
+            return None
+
+        try:
+            return await guild.fetch_member(ctx.author.id)
+        except discord.NotFound:
+            await ctx.send("You don't appear to be a member of the GSUS server.")
+            return None
+
+    def _member_role_ids(self, member: discord.Member) -> list[str]:
+        """Return the member's role IDs as a list of strings."""
+        return [str(role.id) for role in member.roles]
+
+    async def _provision_account(
+        self, username: str, role_ids: list[str]
+    ) -> dict[str, str]:
+        """Provision the NextCloud account and return the generated credentials."""
+        if self.api is None:
+            raise ProvisioningError("NextCloud API is not configured.")
+
+        return await provision_account(self.api, username, role_ids)
+
+    async def _send_response(self, ctx, content: str, *, hidden: bool = False) -> None:
+        """Send a response in the invoking context, using ephemeral mode when available."""
+        if hidden and getattr(ctx, "interaction", None) is not None:
+            try:
+                await ctx.send(content, hidden=True)
+                return
+            except TypeError:
+                pass
+
+        await ctx.send(content)
+
+    async def _send_credentials(
+        self, ctx, member: discord.Member, result: dict[str, str]
+    ) -> None:
+        """DM the new account credentials to the member.
+
+        If the bot cannot DM the target, notify the invoking context.
+        """
+        message = (
+            "Your NextCloud account has been created.\n\n"
+            f"Username: {inline(result['username'])}\n"
+            f"Password: {inline(result['password'])}"
         )
+
+        try:
+            await member.send(message)
+        except Forbidden:
+            await self._send_response(
+                ctx,
+                "Account created, but I could not DM the user."
+                "Please contact a member of the Tech Team.",
+                hidden=True,
+            )
